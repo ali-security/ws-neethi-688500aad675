@@ -1,0 +1,98 @@
+# Sealed-libraries build workflow for Apache Neethi 3.0.3.
+# Upstream (Apache SVN / GitHub mirror) ships no CI; this mirrors the release build:
+# `mvn package` with the pom's own surefire configuration running the full suite,
+# sources compiled for target 1.5 as the pom declares. The reference jar was built on
+# JDK 1.6.0_65, which no setup-java distribution serves; zulu 7 is the closest JDK
+# that still accepts -source/-target 1.5. Maven 3.3.9 runs on JDK 7.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MAVEN_VERSION: 3.3.9
+      MAVEN_OPTS: -Dhttps.protocols=TLSv1.2 -Xmx1g
+    steps:
+      - uses: actions/checkout@v4
+
+      # Azul's metadata API (and so setup-java's `zulu` resolver) no longer lists JDK 7;
+      # the CA tarball is still served from the Azul CDN, so install it as a jdkfile.
+      - name: Cache JDK 7 tarball
+        id: jdk-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/jdk7.tar.gz
+          key: zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+
+      - name: Download JDK 7
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: curl -fsSL https://cdn.azul.com/zulu/bin/zulu7.56.0.11-ca-jdk7.0.352-linux_x64.tar.gz -o /tmp/jdk7.tar.gz
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: /tmp/jdk7.tar.gz
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" -o /tmp/maven.tgz
+          sudo tar -xzf /tmp/maven.tgz -C /opt
+
+      - name: Add Maven to PATH
+        run: echo "/opt/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test
+        run: |
+          java -version
+          mvn -v
+          # apache-rat (licence-header gate) is bound to the verify phase; not a test.
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -e clean package -Drat.skip=true \
+              -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false
+          else
+            mvn -B -e clean package -Drat.skip=true
+          fi
+
+      - name: Report test results
+        if: always()
+        run: |
+          shopt -s nullglob
+          for f in target/surefire-reports/TEST-*.xml; do
+            python3 - "$f" <<'EOF'
+          import sys, xml.etree.ElementTree as ET
+          r = ET.parse(sys.argv[1]).getroot()
+          print("%s: tests=%s failures=%s errors=%s skipped=%s" % (r.get("name"), r.get("tests"), r.get("failures"), r.get("errors"), r.get("skipped")))
+          for tc in r.iter("testcase"):
+              s = tc.find("skipped")
+              if s is not None:
+                  print("  SKIPPED %s.%s: %s" % (tc.get("classname"), tc.get("name"), s.get("message") or (s.text or "").strip() or "no message"))
+          EOF
+          done
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: neethi-jar
+          path: target/neethi-3.0.3.jar
+          if-no-files-found: error
